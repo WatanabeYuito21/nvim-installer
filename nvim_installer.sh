@@ -1,56 +1,259 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# Neovim インストールスクリプト (Debian/CentOS系のみ対応)
+# Neovim インストールスクリプト
+# 多数のLinuxディストリビューションとmacOSに対応
 # 参考: https://qiita.com/ksh-fthr/items/48dcc42c7a805320b49a
 
-set -e  # エラーが発生したら停止
+set -euo pipefail  # エラー時停止、未定義変数の使用を禁止、パイプエラーを検知
+
+# ================================================================================
+# グローバル変数
+# ================================================================================
+
+readonly SCRIPT_VERSION="2.0.0"
+readonly SCRIPT_NAME=$(basename "$0")
+readonly LOG_FILE="${LOG_FILE:-/tmp/nvim_installer_$(date +%Y%m%d_%H%M%S).log}"
+readonly WORK_DIR="${WORK_DIR:-$HOME/neovim_build}"
+readonly INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
+
+# デフォルト設定
+AUTO_YES=false
+INSTALL_METHOD=""
+NVIM_VERSION_TAG="stable"
+VERBOSE=false
+DRY_RUN=false
+
+# ================================================================================
+# ユーティリティ関数
+# ================================================================================
+
+# ログ出力用の関数
+log() {
+    echo "[$(date +'%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"
+}
 
 # 色付き出力用の関数
 print_info() {
-    echo -e "\033[32m[INFO]\033[0m $1"
+    echo -e "\033[32m[INFO]\033[0m $1" | tee -a "$LOG_FILE"
 }
 
 print_error() {
-    echo -e "\033[31m[ERROR]\033[0m $1"
+    echo -e "\033[31m[ERROR]\033[0m $1" | tee -a "$LOG_FILE" >&2
 }
 
 print_warning() {
-    echo -e "\033[33m[WARNING]\033[0m $1"
+    echo -e "\033[33m[WARNING]\033[0m $1" | tee -a "$LOG_FILE"
+}
+
+print_success() {
+    echo -e "\033[1;32m[SUCCESS]\033[0m $1" | tee -a "$LOG_FILE"
+}
+
+# デバッグ出力
+debug() {
+    if [[ "$VERBOSE" == true ]]; then
+        echo -e "\033[36m[DEBUG]\033[0m $1" | tee -a "$LOG_FILE"
+    fi
+}
+
+# ヘルプメッセージを表示
+show_help() {
+    cat << EOF
+使い方: $SCRIPT_NAME [オプション]
+
+Neovim インストールスクリプト - 複数のLinuxディストリビューションとmacOSに対応
+
+オプション:
+    -h, --help              このヘルプメッセージを表示
+    -v, --version           スクリプトのバージョンを表示
+    -m, --method METHOD     インストール方法を指定 (package|appimage|source)
+    -y, --yes               すべてのプロンプトに自動でyesと答える
+    -t, --tag TAG           インストールするNeovimのバージョンタグ (デフォルト: stable)
+    --verbose               詳細な出力を表示
+    --dry-run              実際にはインストールせず、実行される操作を表示
+    --install-dir DIR       AppImageのインストール先 (デフォルト: ~/.local/bin)
+    --work-dir DIR          ソースビルドの作業ディレクトリ (デフォルト: ~/neovim_build)
+
+インストール方法:
+    package     - パッケージマネージャーを使用（推奨）
+    appimage    - AppImageを使用（最新版）
+    source      - ソースからビルド（カスタマイズ可能）
+
+例:
+    $SCRIPT_NAME                          # 対話モードで実行
+    $SCRIPT_NAME -m package -y            # パッケージマネージャーで自動インストール
+    $SCRIPT_NAME -m source -t v0.9.5      # 特定バージョンをソースからビルド
+    $SCRIPT_NAME --dry-run --verbose      # ドライランで詳細表示
+
+EOF
+    exit 0
+}
+
+# バージョン情報を表示
+show_version() {
+    echo "$SCRIPT_NAME version $SCRIPT_VERSION"
+    exit 0
+}
+
+# クリーンアップ関数
+cleanup() {
+    local exit_code=$?
+    if [[ $exit_code -ne 0 ]]; then
+        print_error "スクリプトがエラーで終了しました (終了コード: $exit_code)"
+        print_info "ログファイル: $LOG_FILE"
+    fi
+    # 必要に応じて一時ファイルを削除
+}
+
+# エラーハンドラー
+error_handler() {
+    local line_num=$1
+    print_error "エラーが発生しました (行: $line_num)"
+    cleanup
+    exit 1
+}
+
+# トラップ設定
+trap 'error_handler ${LINENO}' ERR
+trap cleanup EXIT
+
+# ユーザーに確認を求める
+ask_confirmation() {
+    local message=$1
+    if [[ "$AUTO_YES" == true ]]; then
+        debug "自動承認モード: $message"
+        return 0
+    fi
+
+    read -p "$message [y/N]: " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# コマンドの存在チェック
+command_exists() {
+    command -v "$1" &> /dev/null
 }
 
 # 既存のNeovimをチェック
 check_existing_neovim() {
-    if command -v nvim &> /dev/null; then
-        NVIM_VERSION=$(nvim --version | head -n 1)
+    if command_exists nvim; then
+        local nvim_version
+        nvim_version=$(nvim --version | head -n 1)
         print_info "Neovimは既にインストールされています"
-        print_info "バージョン: $NVIM_VERSION"
+        print_info "バージョン: $nvim_version"
+        print_info "インストール場所: $(command -v nvim)"
 
-        print_warning "既存のNeovimを上書きしますか? [y/N]"
-        read -p "> " overwrite
-
-        if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
+        if ask_confirmation "既存のNeovimを上書きしますか?"; then
+            print_info "既存のNeovimを上書きしてインストールを続行します"
+        else
             print_info "インストールを終了します"
             exit 0
         fi
-
-        print_info "既存のNeovimを上書きしてインストールを続行します"
     fi
 }
+
+# OS検出（拡張版）
 detect_os() {
-    if command -v apt &> /dev/null; then
+    debug "OS検出を開始..."
+
+    # macOS検出
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        OS="macos"
+        if command_exists brew; then
+            PKG_CMD="brew"
+            debug "Homebrewが検出されました"
+        else
+            print_warning "Homebrewがインストールされていません"
+            print_info "Homebrewをインストールするには: https://brew.sh/"
+            PKG_CMD=""
+        fi
+    # Arch Linux系
+    elif command_exists pacman; then
+        OS="arch"
+        PKG_CMD="pacman"
+    # Alpine Linux
+    elif command_exists apk; then
+        OS="alpine"
+        PKG_CMD="apk"
+    # Debian/Ubuntu系
+    elif command_exists apt; then
         OS="debian"
         PKG_CMD="apt"
-    elif command -v dnf &> /dev/null; then
+    # Fedora系
+    elif command_exists dnf; then
         OS="fedora"
         PKG_CMD="dnf"
-    elif command -v yum &> /dev/null; then
+    # CentOS/RHEL系
+    elif command_exists yum; then
         OS="centos"
         PKG_CMD="yum"
+    # openSUSE系
+    elif command_exists zypper; then
+        OS="opensuse"
+        PKG_CMD="zypper"
     else
-        print_error "サポートされていないOSです。Debian/Ubuntu または CentOS/RHEL/Fedora のみ対応しています。"
+        print_error "サポートされていないOSです"
+        print_info "サポートOS: Debian/Ubuntu, CentOS/RHEL/Fedora, Arch Linux, Alpine Linux, openSUSE, macOS"
         exit 1
     fi
+
     print_info "検出されたOS: $OS"
+    debug "パッケージマネージャー: $PKG_CMD"
+}
+
+# sudo実行（ドライラン対応）
+run_sudo() {
+    if [[ "$DRY_RUN" == true ]]; then
+        print_info "[DRY RUN] sudo $*"
+    else
+        debug "実行: sudo $*"
+        sudo "$@"
+    fi
+}
+
+# パッケージマネージャーでパッケージをインストール
+install_packages() {
+    local packages=("$@")
+
+    if [[ "$DRY_RUN" == true ]]; then
+        print_info "[DRY RUN] パッケージをインストール: ${packages[*]}"
+        return 0
+    fi
+
+    case $OS in
+        debian)
+            run_sudo apt update
+            run_sudo apt install -y "${packages[@]}"
+            ;;
+        centos)
+            run_sudo yum install -y "${packages[@]}"
+            ;;
+        fedora)
+            run_sudo dnf install -y "${packages[@]}"
+            ;;
+        arch)
+            run_sudo pacman -S --noconfirm "${packages[@]}"
+            ;;
+        alpine)
+            run_sudo apk add --no-cache "${packages[@]}"
+            ;;
+        opensuse)
+            run_sudo zypper install -y "${packages[@]}"
+            ;;
+        macos)
+            if [[ -n "$PKG_CMD" ]]; then
+                brew install "${packages[@]}"
+            else
+                print_error "Homebrewが必要です"
+                exit 1
+            fi
+            ;;
+    esac
 }
 
 # ソースビルド用の依存関係をインストール
@@ -59,16 +262,28 @@ install_build_dependencies() {
 
     case $OS in
         debian)
-            sudo apt update
-            sudo apt install -y git build-essential cmake gettext libtool libtool-bin autoconf automake pkg-config unzip curl
+            install_packages git build-essential cmake gettext libtool libtool-bin autoconf automake pkg-config unzip curl
             ;;
         centos)
-            sudo yum groupinstall -y "Development Tools"
-            sudo yum install -y git cmake3 gettext libtool autoconf automake pkgconfig unzip curl
+            run_sudo yum groupinstall -y "Development Tools"
+            install_packages git cmake3 gettext libtool autoconf automake pkgconfig unzip curl
             ;;
         fedora)
-            sudo dnf groupinstall -y "Development Tools"
-            sudo dnf install -y git cmake gettext libtool autoconf automake pkgconfig unzip curl
+            run_sudo dnf groupinstall -y "Development Tools"
+            install_packages git cmake gettext libtool autoconf automake pkgconfig unzip curl
+            ;;
+        arch)
+            install_packages base-devel git cmake unzip curl
+            ;;
+        alpine)
+            install_packages build-base git cmake automake autoconf libtool pkgconf curl unzip gettext-dev
+            ;;
+        opensuse)
+            run_sudo zypper install -y -t pattern devel_basis
+            install_packages git cmake gettext-tools libtool autoconf automake pkg-config unzip curl
+            ;;
+        macos)
+            install_packages cmake automake pkg-config gettext curl
             ;;
     esac
 }
@@ -78,15 +293,13 @@ install_appimage_dependencies() {
     print_info "AppImage用の依存関係をインストールしています..."
 
     case $OS in
-        debian)
-            sudo apt update
-            sudo apt install -y wget curl
+        debian|centos|fedora|arch|alpine|opensuse)
+            install_packages wget curl fuse
             ;;
-        centos)
-            sudo yum install -y wget curl
-            ;;
-        fedora)
-            sudo dnf install -y wget curl
+        macos)
+            print_warning "macOSではAppImageはサポートされていません"
+            print_info "代わりにHomebrewまたはソースビルドを使用してください"
+            exit 1
             ;;
     esac
 }
@@ -97,11 +310,16 @@ build_neovim() {
     install_build_dependencies
 
     print_info "Neovimをソースからビルドしています..."
+    print_info "バージョン: $NVIM_VERSION_TAG"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        print_info "[DRY RUN] ソースからビルドします"
+        return 0
+    fi
 
     # 作業ディレクトリを作成
-    WORK_DIR="$HOME/neovim_build"
     mkdir -p "$WORK_DIR"
-    cd "$WORK_DIR"
+    cd "$WORK_DIR" || exit 1
 
     # 既存のソースコードがある場合は削除
     if [[ -d "neovim" ]]; then
@@ -112,23 +330,35 @@ build_neovim() {
     # Neovimのソースコードをクローン
     print_info "Neovimのソースコードをクローンしています..."
     git clone https://github.com/neovim/neovim.git
-    cd neovim
+    cd neovim || exit 1
 
-    # 最新の安定版をチェックアウト
-    print_info "最新の安定版を取得しています..."
-    git checkout stable
+    # 指定されたバージョンをチェックアウト
+    print_info "バージョン $NVIM_VERSION_TAG をチェックアウトしています..."
+    git checkout "$NVIM_VERSION_TAG"
 
     # ビルド
-    print_info "ビルドを開始しています..."
-    make CMAKE_BUILD_TYPE=Release
+    print_info "ビルドを開始しています（これには数分かかる場合があります）..."
+
+    # CentOSの場合cmake3を使用
+    local cmake_cmd="cmake"
+    if [[ "$OS" == "centos" ]] && command_exists cmake3; then
+        cmake_cmd="cmake3"
+    fi
+
+    make CMAKE_BUILD_TYPE=Release CMAKE_EXTRA_FLAGS="-DCMAKE_INSTALL_PREFIX=/usr/local"
 
     # インストール
     print_info "インストールしています..."
-    sudo make install
+    run_sudo make install
 
     # 作業ディレクトリをクリーンアップ
-    cd "$HOME"
-    rm -rf "$WORK_DIR"
+    if ask_confirmation "作業ディレクトリ ($WORK_DIR) を削除しますか?"; then
+        cd "$HOME" || exit 1
+        rm -rf "$WORK_DIR"
+        print_info "作業ディレクトリを削除しました"
+    else
+        print_info "作業ディレクトリを保持します: $WORK_DIR"
+    fi
 }
 
 # AppImageを使用してインストール
@@ -138,24 +368,65 @@ install_appimage() {
 
     print_info "AppImageを使用してNeovimをインストールしています..."
 
+    if [[ "$DRY_RUN" == true ]]; then
+        print_info "[DRY RUN] AppImageをダウンロードしてインストールします"
+        return 0
+    fi
+
     # インストール先ディレクトリを作成
-    INSTALL_DIR="$HOME/.local/bin"
     mkdir -p "$INSTALL_DIR"
+
+    # 既存のAppImageをバックアップ
+    if [[ -f "$INSTALL_DIR/nvim" ]]; then
+        local backup_file="$INSTALL_DIR/nvim.backup.$(date +%Y%m%d_%H%M%S)"
+        print_info "既存のAppImageをバックアップしています: $backup_file"
+        mv "$INSTALL_DIR/nvim" "$backup_file"
+    fi
 
     # AppImageをダウンロード
     print_info "Neovim AppImageをダウンロードしています..."
-    wget -O "$INSTALL_DIR/nvim" https://github.com/neovim/neovim/releases/latest/download/nvim.appimage
+
+    # バージョンタグに基づいてURLを決定
+    local download_url
+    if [[ "$NVIM_VERSION_TAG" == "stable" || "$NVIM_VERSION_TAG" == "latest" ]]; then
+        download_url="https://github.com/neovim/neovim/releases/latest/download/nvim.appimage"
+    else
+        download_url="https://github.com/neovim/neovim/releases/download/${NVIM_VERSION_TAG}/nvim.appimage"
+    fi
+
+    debug "ダウンロードURL: $download_url"
+
+    if ! wget -O "$INSTALL_DIR/nvim" "$download_url"; then
+        print_error "AppImageのダウンロードに失敗しました"
+        exit 1
+    fi
 
     # 実行権限を付与
     chmod +x "$INSTALL_DIR/nvim"
 
     # PATHに追加されているかチェック
     if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
-        print_info "PATHに$INSTALL_DIRを追加してください:"
-        echo "export PATH=\"\$PATH:$INSTALL_DIR\"" >> "$HOME/.bashrc"
-        echo "export PATH=\"\$PATH:$INSTALL_DIR\"" >> "$HOME/.zshrc" 2>/dev/null || true
-        print_info "シェルを再起動するか、以下のコマンドを実行してください:"
-        print_info "source ~/.bashrc"
+        print_warning "PATHに$INSTALL_DIRが含まれていません"
+
+        if ask_confirmation "PATHに$INSTALL_DIRを追加しますか?"; then
+            # シェル設定ファイルに追加
+            local shell_config=""
+            if [[ -f "$HOME/.bashrc" ]]; then
+                shell_config="$HOME/.bashrc"
+            elif [[ -f "$HOME/.zshrc" ]]; then
+                shell_config="$HOME/.zshrc"
+            fi
+
+            if [[ -n "$shell_config" ]]; then
+                echo "export PATH=\"\$PATH:$INSTALL_DIR\"" >> "$shell_config"
+                print_info "$shell_config に追加しました"
+                print_info "シェルを再起動するか、以下のコマンドを実行してください:"
+                print_info "  source $shell_config"
+            fi
+        else
+            print_info "手動でPATHに追加してください:"
+            print_info "  export PATH=\"\$PATH:$INSTALL_DIR\""
+        fi
     fi
 }
 
@@ -163,40 +434,66 @@ install_appimage() {
 install_package_manager() {
     print_info "パッケージマネージャーを使用してNeovimをインストールしています..."
 
+    if [[ "$DRY_RUN" == true ]]; then
+        print_info "[DRY RUN] パッケージマネージャーでインストールします"
+        return 0
+    fi
+
     case $OS in
         debian)
-            sudo apt update
-            sudo apt install -y neovim
+            run_sudo apt update
+            install_packages neovim
             ;;
         centos)
-            sudo yum install -y epel-release
-            sudo yum install -y neovim python3-neovim
+            # EPELリポジトリを有効化
+            run_sudo yum install -y epel-release
+            install_packages neovim python3-neovim
             ;;
         fedora)
-            sudo dnf install -y neovim python3-neovim
+            install_packages neovim python3-neovim
+            ;;
+        arch)
+            install_packages neovim
+            ;;
+        alpine)
+            install_packages neovim
+            ;;
+        opensuse)
+            install_packages neovim
+            ;;
+        macos)
+            install_packages neovim
             ;;
     esac
 }
 
 # インストール方法を選択
 choose_install_method() {
-    echo "Neovimのインストール方法を選択してください:"
-    echo "1) パッケージマネージャー (推奨)"
-    echo "2) AppImage"
-    echo "3) ソースからビルド"
-    echo "4) 終了"
+    # コマンドラインで指定された場合はそれを使用
+    if [[ -n "$INSTALL_METHOD" ]]; then
+        debug "コマンドラインで指定されたインストール方法: $INSTALL_METHOD"
+        return
+    fi
 
-    read -p "選択してください [1-4]: " choice
+    echo ""
+    echo "Neovimのインストール方法を選択してください:"
+    echo "  1) パッケージマネージャー (推奨・簡単)"
+    echo "  2) AppImage (最新版)"
+    echo "  3) ソースからビルド (カスタマイズ可能)"
+    echo "  4) 終了"
+    echo ""
+
+    read -p "選択してください [1-4]: " -r choice
 
     case $choice in
         1)
-            install_package_manager
+            INSTALL_METHOD="package"
             ;;
         2)
-            install_appimage
+            INSTALL_METHOD="appimage"
             ;;
         3)
-            build_neovim
+            INSTALL_METHOD="source"
             ;;
         4)
             print_info "インストールを終了します"
@@ -209,27 +506,111 @@ choose_install_method() {
     esac
 }
 
-
+# インストール方法を実行
+execute_install_method() {
+    case $INSTALL_METHOD in
+        package)
+            install_package_manager
+            ;;
+        appimage)
+            install_appimage
+            ;;
+        source)
+            build_neovim
+            ;;
+        *)
+            print_error "無効なインストール方法: $INSTALL_METHOD"
+            print_info "有効な方法: package, appimage, source"
+            exit 1
+            ;;
+    esac
+}
 
 # インストール確認
 verify_installation() {
     print_info "インストールを確認しています..."
 
-    if command -v nvim &> /dev/null; then
-        NVIM_VERSION=$(nvim --version | head -n 1)
-        print_info "Neovimが正常にインストールされました"
-        print_info "バージョン: $NVIM_VERSION"
-        print_info "インストール完了！"
+    if [[ "$DRY_RUN" == true ]]; then
+        print_info "[DRY RUN] インストールの確認をスキップします"
+        return 0
+    fi
+
+    if command_exists nvim; then
+        local nvim_version
+        nvim_version=$(nvim --version | head -n 1)
+        local nvim_path
+        nvim_path=$(command -v nvim)
+
+        print_success "Neovimが正常にインストールされました！"
+        print_info "バージョン: $nvim_version"
+        print_info "パス: $nvim_path"
+        print_info ""
         print_info "Neovimを起動するには 'nvim' コマンドを実行してください"
+        print_info "ヘルプを表示するには 'nvim --help' を実行してください"
     else
         print_error "Neovimのインストールに失敗しました"
+        print_info "ログファイルを確認してください: $LOG_FILE"
         exit 1
     fi
 }
 
+# コマンドライン引数をパース
+parse_arguments() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -h|--help)
+                show_help
+                ;;
+            -v|--version)
+                show_version
+                ;;
+            -m|--method)
+                INSTALL_METHOD="$2"
+                shift 2
+                ;;
+            -y|--yes)
+                AUTO_YES=true
+                shift
+                ;;
+            -t|--tag)
+                NVIM_VERSION_TAG="$2"
+                shift 2
+                ;;
+            --verbose)
+                VERBOSE=true
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=true
+                print_warning "ドライランモード: 実際にはインストールしません"
+                shift
+                ;;
+            --install-dir)
+                INSTALL_DIR="$2"
+                shift 2
+                ;;
+            --work-dir)
+                WORK_DIR="$2"
+                shift 2
+                ;;
+            *)
+                print_error "不明なオプション: $1"
+                echo "ヘルプを表示するには --help を使用してください"
+                exit 1
+                ;;
+        esac
+    done
+}
+
 # メイン処理
 main() {
-    print_info "Neovimインストールスクリプトを開始します"
+    # コマンドライン引数をパース
+    parse_arguments "$@"
+
+    print_info "==================================================="
+    print_info "  Neovim インストールスクリプト v$SCRIPT_VERSION"
+    print_info "==================================================="
+    print_info "ログファイル: $LOG_FILE"
 
     # 既存のNeovimをチェック
     check_existing_neovim
@@ -240,8 +621,25 @@ main() {
     # インストール方法選択
     choose_install_method
 
+    # インストール方法を実行
+    print_info ""
+    print_info "インストール方法: $INSTALL_METHOD"
+    print_info "バージョンタグ: $NVIM_VERSION_TAG"
+    print_info ""
+
+    if ! ask_confirmation "インストールを続行しますか?"; then
+        print_info "インストールをキャンセルしました"
+        exit 0
+    fi
+
+    execute_install_method
+
     # インストール確認
+    print_info ""
     verify_installation
+
+    print_info ""
+    print_success "すべての処理が完了しました！"
 }
 
 # スクリプト実行

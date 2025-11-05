@@ -32,7 +32,8 @@ dist/
 *.sublime-*
 
 # Local test files
-test_*
+test_*.log
+test_*.tmp
 debug_*
 
 # Environment files
