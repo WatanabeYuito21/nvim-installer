@@ -361,6 +361,25 @@ build_neovim() {
     fi
 }
 
+# アーキテクチャを検出
+detect_architecture() {
+    local arch
+    arch=$(uname -m)
+
+    case $arch in
+        x86_64|amd64)
+            echo "x86_64"
+            ;;
+        aarch64|arm64)
+            echo "arm64"
+            ;;
+        *)
+            print_error "サポートされていないアーキテクチャです: $arch"
+            exit 1
+            ;;
+    esac
+}
+
 # AppImageを使用してインストール
 install_appimage() {
     # AppImage用の依存関係をインストール
@@ -386,12 +405,19 @@ install_appimage() {
     # AppImageをダウンロード
     print_info "Neovim AppImageをダウンロードしています..."
 
-    # バージョンタグに基づいてURLを決定
+    # アーキテクチャを検出
+    local arch
+    arch=$(detect_architecture)
+    debug "検出されたアーキテクチャ: $arch"
+
+    # バージョンタグとアーキテクチャに基づいてURLを決定
     local download_url
+    local appimage_name="nvim-linux-${arch}.appimage"
+
     if [[ "$NVIM_VERSION_TAG" == "stable" || "$NVIM_VERSION_TAG" == "latest" ]]; then
-        download_url="https://github.com/neovim/neovim/releases/latest/download/nvim.appimage"
+        download_url="https://github.com/neovim/neovim/releases/latest/download/${appimage_name}"
     else
-        download_url="https://github.com/neovim/neovim/releases/download/${NVIM_VERSION_TAG}/nvim.appimage"
+        download_url="https://github.com/neovim/neovim/releases/download/${NVIM_VERSION_TAG}/${appimage_name}"
     fi
 
     debug "ダウンロードURL: $download_url"
